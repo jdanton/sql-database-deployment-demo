@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  TEST publish profile.
+
+  Identical policy to dev.publish.xml - only the target name and SQLCMD
+  variables differ. See dev.publish.xml for why each setting is what it is.
+
+  Keeping the three profiles textually identical apart from the environment
+  block is intentional: `diff dev.publish.xml test.publish.xml` should return
+  four lines. Anything more is a policy divergence somebody has to justify.
+-->
+<Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+
+    <TargetDatabaseName>sqldb-contoso-sales-test</TargetDatabaseName>
+    <DeployScriptFileName>Contoso.Sales.Database.sql</DeployScriptFileName>
+
+    <BlockOnPossibleDataLoss>True</BlockOnPossibleDataLoss>
+
+    <DropObjectsNotInSource>False</DropObjectsNotInSource>
+    <DropPermissionsNotInSource>False</DropPermissionsNotInSource>
+    <DropRoleMembersNotInSource>False</DropRoleMembersNotInSource>
+    <DropStatisticsNotInSource>False</DropStatisticsNotInSource>
+
+    <GenerateSmartDefaults>False</GenerateSmartDefaults>
+    <IgnoreColumnOrder>True</IgnoreColumnOrder>
+    <ScriptDatabaseOptions>False</ScriptDatabaseOptions>
+    <VerifyDeployment>True</VerifyDeployment>
+    <AllowIncompatiblePlatform>False</AllowIncompatiblePlatform>
+
+    <!-- One boolean per object type; the combined <ExcludeObjectTypes> form is
+         silently ignored by DacFx. See dev.publish.xml. -->
+    <ExcludeUsers>True</ExcludeUsers>
+    <ExcludeLogins>True</ExcludeLogins>
+    <ExcludeServerRoleMembership>True</ExcludeServerRoleMembership>
+    <ExcludeCredentials>True</ExcludeCredentials>
+
+    <IncludeCompositeObjects>True</IncludeCompositeObjects>
+    <ScriptNewConstraintValidation>True</ScriptNewConstraintValidation>
+    <!-- CommandTimeout is passed on the SqlPackage command line - profiles do
+         not carry it. See dev.publish.xml. -->
+    <RegisterDataTierApplication>False</RegisterDataTierApplication>
+
+  </PropertyGroup>
+
+  <ItemGroup>
+    <SqlCmdVariable Include="EnvName">
+      <Value>test</Value>
+    </SqlCmdVariable>
+    <SqlCmdVariable Include="AppUserName">
+      <Value>app-contoso-sales-test</Value>
+    </SqlCmdVariable>
+  </ItemGroup>
+</Project>

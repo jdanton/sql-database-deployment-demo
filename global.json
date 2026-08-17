@@ -1,0 +1,20 @@
+{
+  "$comment": [
+    "Pins the .NET SDK so the build and the SqlPackage tool agree on a runtime.",
+    "",
+    "Why this file exists: the microsoft.sqlpackage tool package ships BOTH net8.0",
+    "and net10.0 assets, and `dotnet tool restore` picks the asset matching the SDK",
+    "in use. Restore it with a .NET 10 SDK on a machine that only has the .NET 10.0.5",
+    "runtime and the tool selects the net10.0 asset, which demands 10.0.8+, and every",
+    "sqlpackage invocation dies with 'You must install or update .NET to run this",
+    "application'. Pinning to the 8.0 LTS SDK in CI keeps the choice deterministic.",
+    "",
+    "rollForward=latestMajor means a developer with only a newer SDK can still build;",
+    "they just need a matching runtime for the tool. See docs/08-troubleshooting.md."
+  ],
+  "sdk": {
+    "version": "8.0.100",
+    "rollForward": "latestMajor",
+    "allowPrerelease": false
+  }
+}

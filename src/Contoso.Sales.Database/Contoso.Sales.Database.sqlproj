@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SDK-style SQL project (Microsoft.Build.Sql).
+
+  Unlike the legacy SSDT .sqlproj, this file does NOT list every .sql file.
+  The SDK globs **/*.sql automatically, so adding a table is "create the file,
+  commit it" - no project-file edit, and therefore no merge conflict on the
+  project file. That single property is what makes this workable for a team.
+
+  Builds anywhere `dotnet` runs (macOS/Linux/Windows, hosted or self-hosted
+  agents). No Visual Studio, no SSDT, no Windows requirement.
+
+    dotnet build -c Release      ->  bin/Release/Contoso.Sales.Database.dacpac
+-->
+<Project Sdk="Microsoft.Build.Sql/2.2.0">
+
+  <PropertyGroup>
+    <Name>Contoso.Sales.Database</Name>
+
+    <!-- Azure SQL Database. For SQL Server 2022 use
+         Microsoft.Data.Tools.Schema.Sql.Sql160DatabaseSchemaProvider.
+         Getting this wrong is the #1 cause of "works on my box, fails in CI":
+         the DSP is what makes the compiler reject T-SQL the target can't run. -->
+    <DSP>Microsoft.Data.Tools.Schema.Sql.SqlAzureV12DatabaseSchemaProvider</DSP>
+
+    <ModelCollation>1033, CI</ModelCollation>
+
+    <!-- Build warnings are real findings (unresolved references, deprecated
+         syntax). Start false while you baseline an existing database, then
+         flip to true once the backlog is clean - see docs/02-getting-started.md. -->
+    <TreatTSqlWarningsAsErrors>false</TreatTSqlWarningsAsErrors>
+
+    <!-- SQL71502 = unresolved reference. Leave it OFF (i.e. not suppressed) so
+         a typo'd column name fails the build instead of failing production.
+         <SuppressTSqlWarnings>71502</SuppressTSqlWarnings> -->
+
+    <GenerateCreateScript>False</GenerateCreateScript>
+  </PropertyGroup>
+
+  <!--
+    Scripts/ holds deployment scripts, not schema. They must be excluded from
+    the compiled model: the reference-data files are DML (MERGE), which is not
+    valid inside a database model and would fail the build.
+  -->
+  <ItemGroup>
+    <Build Remove="Scripts/**/*.sql" />
+    <PreDeploy Include="Scripts/PreDeployment.sql" />
+    <PostDeploy Include="Scripts/PostDeployment.sql" />
+    <None Include="Scripts/ReferenceData/**/*.sql" />
+  </ItemGroup>
+
+  <!--
+    SQLCMD variables. Values are supplied at publish time (/v:EnvName=test) or
+    from a publish profile. Defaults here keep a bare `dotnet build` working
+    and make a local publish default to the safest environment.
+  -->
+  <ItemGroup>
+    <SqlCmdVariable Include="EnvName">
+      <DefaultValue>dev</DefaultValue>
+      <Value>$(SqlCmdVar__EnvName)</Value>
+    </SqlCmdVariable>
+    <SqlCmdVariable Include="AppUserName">
+      <DefaultValue>app-contoso-sales-dev</DefaultValue>
+      <Value>$(SqlCmdVar__AppUserName)</Value>
+    </SqlCmdVariable>
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,56 @@
+# Build stage template: SQL project -> DACPAC -> pipeline artifact.
+#
+# Built ONCE, here. Every environment deploys this exact artifact. If test and
+# prod each rebuilt from source they could differ - a NuGet resolution, an SDK
+# patch, a rebased branch - and then "it worked in test" guarantees nothing.
+
+parameters:
+- name: pool
+  type: object
+- name: dotnetVersion
+  type: string
+  default: '8.0.x'
+- name: artifactName
+  type: string
+  default: 'database'
+
+jobs:
+- job: build
+  displayName: Build DACPAC
+  pool: ${{ parameters.pool }}
+  steps:
+
+  - checkout: self
+    fetchDepth: 1
+
+  # Pin the SDK. The microsoft.sqlpackage tool ships both net8.0 and net10.0
+  # assets and `dotnet tool restore` resolves against the SDK in use, so an
+  # unpinned agent can restore a build of sqlpackage whose runtime is absent.
+  - task: UseDotNet@2
+    displayName: Install .NET SDK ${{ parameters.dotnetVersion }}
+    inputs:
+      packageType: sdk
+      version: ${{ parameters.dotnetVersion }}
+
+  - script: dotnet tool restore
+    displayName: Restore pinned tools (sqlpackage)
+
+  - script: dotnet build -c Release src/Contoso.Sales.Database/Contoso.Sales.Database.sqlproj
+    displayName: Build SQL project
+
+  # The DACPAC alone is not enough to reproduce a deployment - the publish
+  # profile decides what the deployment is ALLOWED to do. Ship them together so
+  # a re-run months later uses the policy that was reviewed at build time.
+  - task: CopyFiles@2
+    displayName: Stage DACPAC and publish profiles
+    inputs:
+      SourceFolder: '$(Build.SourcesDirectory)/src/Contoso.Sales.Database'
+      Contents: |
+        bin/Release/*.dacpac
+        publish/*.publish.xml
+      TargetFolder: '$(Build.ArtifactStagingDirectory)'
+      flattenFolders: false
+
+  - publish: '$(Build.ArtifactStagingDirectory)'
+    displayName: Publish artifact
+    artifact: ${{ parameters.artifactName }}

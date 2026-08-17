@@ -1,0 +1,253 @@
+# Deploy stage template.
+#
+# Every deployment is two steps, always in this order:
+#
+#   1. REPORT  - read-only. Ask SqlPackage what it intends to do, render it, and
+#                fail the stage if the plan can destroy data.
+#   2. PUBLISH - do it.
+#
+# Step 1 runs even when step 2 is skipped, which is how pull-request validation
+# works: `publish: false` gives a reviewer the exact deployment plan for their
+# change, measured against a real database, with nothing applied.
+#
+# The report is kept as an artifact on every real deployment too, so "what did
+# this release change in prod" is answerable later without archaeology.
+#
+# Note on optional flags: they are assembled in bash from parameters passed as
+# environment variables, NOT with ${{ if }} inside the script body. Template
+# expressions are evaluated on YAML structure; inside a block scalar they would
+# be literal text and the flag would silently never be applied.
+
+parameters:
+- name: environment          # dev | test | prod
+  type: string
+- name: azdoEnvironment      # Azure DevOps Environment name (this carries the approval)
+  type: string
+- name: pool
+  type: object
+- name: sqlServerFqdn
+  type: string
+- name: sqlDatabase
+  type: string
+- name: publish              # false = report only (pull-request validation)
+  type: boolean
+  default: true
+- name: authMode             # managed-identity | access-token
+  type: string
+  default: 'managed-identity'
+  values:
+  - managed-identity
+  - access-token
+- name: serviceConnection    # required when authMode = access-token
+  type: string
+  default: ''
+- name: managedIdentityClientId   # only for a USER-assigned identity
+  type: string
+  default: ''
+- name: commandTimeout
+  type: number
+  default: 120
+- name: allowDataLoss        # refused for prod inside scripts/sql-deploy.sh
+  type: boolean
+  default: false
+- name: dotnetVersion
+  type: string
+  default: '8.0.x'
+- name: artifactName
+  type: string
+  default: 'database'
+
+jobs:
+- deployment: deploy_${{ parameters.environment }}
+  ${{ if parameters.publish }}:
+    displayName: 'Deploy to ${{ parameters.environment }}'
+  ${{ else }}:
+    displayName: 'Validate against ${{ parameters.environment }} (no changes applied)'
+  environment: ${{ parameters.azdoEnvironment }}
+  pool: ${{ parameters.pool }}
+
+  variables:
+    dacpacPath: '$(Pipeline.Workspace)/${{ parameters.artifactName }}/bin/Release/Contoso.Sales.Database.dacpac'
+    profilePath: '$(Pipeline.Workspace)/${{ parameters.artifactName }}/publish/${{ parameters.environment }}.publish.xml'
+    reportDir: '$(Build.ArtifactStagingDirectory)/report'
+
+  strategy:
+    runOnce:
+      deploy:
+        steps:
+
+        # Deployment jobs do NOT check out source automatically.
+        - checkout: self
+          fetchDepth: 1
+
+        - download: current
+          artifact: ${{ parameters.artifactName }}
+          displayName: Download DACPAC artifact
+
+        - task: UseDotNet@2
+          displayName: Install .NET SDK ${{ parameters.dotnetVersion }}
+          inputs:
+            packageType: sdk
+            version: ${{ parameters.dotnetVersion }}
+
+        - script: dotnet tool restore
+          displayName: Restore pinned tools (sqlpackage)
+          workingDirectory: '$(Build.SourcesDirectory)'
+
+        # ---------------------------------------------------------------------
+        # 1. Deploy report - read-only, changes nothing
+        # ---------------------------------------------------------------------
+        - ${{ if eq(parameters.authMode, 'access-token') }}:
+          - task: AzureCLI@2
+            displayName: 'Deploy report: ${{ parameters.environment }}'
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: '$(Build.SourcesDirectory)'
+              inlineScript: |
+                set -euo pipefail
+                scripts/sql-deploy.sh \
+                  --action report \
+                  --env "$ENV_NAME" \
+                  --server "$SQL_SERVER" \
+                  --database "$SQL_DATABASE" \
+                  --dacpac "$DACPAC" \
+                  --profile "$PROFILE" \
+                  --out-dir "$REPORT_DIR" \
+                  --auth access-token \
+                  --command-timeout "$COMMAND_TIMEOUT"
+            env:
+              ENV_NAME: ${{ parameters.environment }}
+              SQL_SERVER: ${{ parameters.sqlServerFqdn }}
+              SQL_DATABASE: ${{ parameters.sqlDatabase }}
+              DACPAC: $(dacpacPath)
+              PROFILE: $(profilePath)
+              REPORT_DIR: $(reportDir)
+              COMMAND_TIMEOUT: ${{ parameters.commandTimeout }}
+
+        - ${{ if eq(parameters.authMode, 'managed-identity') }}:
+          - script: |
+              set -euo pipefail
+              EXTRA=()
+              if [ -n "${MI_CLIENT_ID:-}" ]; then EXTRA+=(--client-id "$MI_CLIENT_ID"); fi
+              scripts/sql-deploy.sh \
+                --action report \
+                --env "$ENV_NAME" \
+                --server "$SQL_SERVER" \
+                --database "$SQL_DATABASE" \
+                --dacpac "$DACPAC" \
+                --profile "$PROFILE" \
+                --out-dir "$REPORT_DIR" \
+                --auth managed-identity \
+                --command-timeout "$COMMAND_TIMEOUT" \
+                ${EXTRA[@]+"${EXTRA[@]}"}
+            displayName: 'Deploy report: ${{ parameters.environment }}'
+            workingDirectory: '$(Build.SourcesDirectory)'
+            env:
+              ENV_NAME: ${{ parameters.environment }}
+              SQL_SERVER: ${{ parameters.sqlServerFqdn }}
+              SQL_DATABASE: ${{ parameters.sqlDatabase }}
+              DACPAC: $(dacpacPath)
+              PROFILE: $(profilePath)
+              REPORT_DIR: $(reportDir)
+              COMMAND_TIMEOUT: ${{ parameters.commandTimeout }}
+              MI_CLIENT_ID: ${{ parameters.managedIdentityClientId }}
+
+        # ---------------------------------------------------------------------
+        # 2. Gate on the report
+        # ---------------------------------------------------------------------
+        # The plan is rendered into the build summary so a reviewer sees it
+        # without downloading anything, and the stage fails on a data-loss plan
+        # unless this run explicitly opted out. sql-deploy.sh refuses the opt-out
+        # for prod, so production cannot be pushed through by parameter alone.
+        - script: |
+            set -euo pipefail
+            ADL="$(printf '%s' "${ALLOW_DATA_LOSS:-false}" | tr '[:upper:]' '[:lower:]')"
+            GATE=()
+            if [ "$ADL" != "true" ]; then GATE+=(--fail-on-data-loss); fi
+            python3 scripts/analyze-deploy-report.py \
+              "$REPORT_DIR/deploy-report.xml" \
+              --title "Deployment plan: $ENV_NAME" \
+              --markdown-out "$REPORT_DIR/plan.md" \
+              --azdo \
+              ${GATE[@]+"${GATE[@]}"}
+          displayName: 'Review deployment plan'
+          workingDirectory: '$(Build.SourcesDirectory)'
+          env:
+            ENV_NAME: ${{ parameters.environment }}
+            REPORT_DIR: $(reportDir)
+            ALLOW_DATA_LOSS: ${{ parameters.allowDataLoss }}
+
+        - publish: '$(reportDir)'
+          displayName: 'Publish deployment plan'
+          artifact: 'deploy-plan-${{ parameters.environment }}-$(Build.BuildId)'
+          condition: succeededOrFailed()
+
+        # ---------------------------------------------------------------------
+        # 3. Publish - the only step that changes anything
+        # ---------------------------------------------------------------------
+        - ${{ if and(parameters.publish, eq(parameters.authMode, 'access-token')) }}:
+          - task: AzureCLI@2
+            displayName: 'PUBLISH to ${{ parameters.environment }}'
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: '$(Build.SourcesDirectory)'
+              inlineScript: |
+                set -euo pipefail
+                ADL="$(printf '%s' "${ALLOW_DATA_LOSS:-false}" | tr '[:upper:]' '[:lower:]')"
+                EXTRA=()
+                if [ "$ADL" = "true" ]; then EXTRA+=(--allow-data-loss); fi
+                scripts/sql-deploy.sh \
+                  --action publish \
+                  --env "$ENV_NAME" \
+                  --server "$SQL_SERVER" \
+                  --database "$SQL_DATABASE" \
+                  --dacpac "$DACPAC" \
+                  --profile "$PROFILE" \
+                  --out-dir "$REPORT_DIR" \
+                  --auth access-token \
+                  --command-timeout "$COMMAND_TIMEOUT" \
+                  ${EXTRA[@]+"${EXTRA[@]}"}
+            env:
+              ENV_NAME: ${{ parameters.environment }}
+              SQL_SERVER: ${{ parameters.sqlServerFqdn }}
+              SQL_DATABASE: ${{ parameters.sqlDatabase }}
+              DACPAC: $(dacpacPath)
+              PROFILE: $(profilePath)
+              REPORT_DIR: $(reportDir)
+              COMMAND_TIMEOUT: ${{ parameters.commandTimeout }}
+              ALLOW_DATA_LOSS: ${{ parameters.allowDataLoss }}
+
+        - ${{ if and(parameters.publish, eq(parameters.authMode, 'managed-identity')) }}:
+          - script: |
+              set -euo pipefail
+              ADL="$(printf '%s' "${ALLOW_DATA_LOSS:-false}" | tr '[:upper:]' '[:lower:]')"
+              EXTRA=()
+              if [ -n "${MI_CLIENT_ID:-}" ]; then EXTRA+=(--client-id "$MI_CLIENT_ID"); fi
+              if [ "$ADL" = "true" ]; then EXTRA+=(--allow-data-loss); fi
+              scripts/sql-deploy.sh \
+                --action publish \
+                --env "$ENV_NAME" \
+                --server "$SQL_SERVER" \
+                --database "$SQL_DATABASE" \
+                --dacpac "$DACPAC" \
+                --profile "$PROFILE" \
+                --out-dir "$REPORT_DIR" \
+                --auth managed-identity \
+                --command-timeout "$COMMAND_TIMEOUT" \
+                ${EXTRA[@]+"${EXTRA[@]}"}
+            displayName: 'PUBLISH to ${{ parameters.environment }}'
+            workingDirectory: '$(Build.SourcesDirectory)'
+            env:
+              ENV_NAME: ${{ parameters.environment }}
+              SQL_SERVER: ${{ parameters.sqlServerFqdn }}
+              SQL_DATABASE: ${{ parameters.sqlDatabase }}
+              DACPAC: $(dacpacPath)
+              PROFILE: $(profilePath)
+              REPORT_DIR: $(reportDir)
+              COMMAND_TIMEOUT: ${{ parameters.commandTimeout }}
+              ALLOW_DATA_LOSS: ${{ parameters.allowDataLoss }}
+              MI_CLIENT_ID: ${{ parameters.managedIdentityClientId }}

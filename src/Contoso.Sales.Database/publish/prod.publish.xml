@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PROD publish profile.
+
+  Identical policy to dev/test - only the target name, the SQLCMD variables and
+  the command timeout differ. See dev.publish.xml for the reasoning behind each
+  setting.
+
+  There is deliberately no "prod is stricter" section. If a setting is right for
+  production it is right for dev, because the whole point of the pipeline is
+  that the plan validated in dev is the plan production runs. Production's extra
+  protection comes from the pipeline - a required approval and a deploy report a
+  human signs off - not from different DacFx options.
+-->
+<Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+
+    <TargetDatabaseName>sqldb-contoso-sales-prod</TargetDatabaseName>
+    <DeployScriptFileName>Contoso.Sales.Database.sql</DeployScriptFileName>
+
+    <BlockOnPossibleDataLoss>True</BlockOnPossibleDataLoss>
+
+    <DropObjectsNotInSource>False</DropObjectsNotInSource>
+    <DropPermissionsNotInSource>False</DropPermissionsNotInSource>
+    <DropRoleMembersNotInSource>False</DropRoleMembersNotInSource>
+    <DropStatisticsNotInSource>False</DropStatisticsNotInSource>
+
+    <GenerateSmartDefaults>False</GenerateSmartDefaults>
+    <IgnoreColumnOrder>True</IgnoreColumnOrder>
+    <ScriptDatabaseOptions>False</ScriptDatabaseOptions>
+    <VerifyDeployment>True</VerifyDeployment>
+    <AllowIncompatiblePlatform>False</AllowIncompatiblePlatform>
+
+    <!-- One boolean per object type; the combined <ExcludeObjectTypes> form is
+         silently ignored by DacFx. See dev.publish.xml. -->
+    <ExcludeUsers>True</ExcludeUsers>
+    <ExcludeLogins>True</ExcludeLogins>
+    <ExcludeServerRoleMembership>True</ExcludeServerRoleMembership>
+    <ExcludeCredentials>True</ExcludeCredentials>
+
+    <IncludeCompositeObjects>True</IncludeCompositeObjects>
+    <ScriptNewConstraintValidation>True</ScriptNewConstraintValidation>
+
+    <!-- Production tables are larger, so index and constraint work takes longer.
+         The longer timeout is applied as /p:CommandTimeout=600 on the SqlPackage
+         command line (see pipelines/azure-pipelines.yml, prod stage) because the
+         publish profile format does not carry CommandTimeout. -->
+
+    <RegisterDataTierApplication>False</RegisterDataTierApplication>
+
+  </PropertyGroup>
+
+  <ItemGroup>
+    <SqlCmdVariable Include="EnvName">
+      <Value>prod</Value>
+    </SqlCmdVariable>
+    <SqlCmdVariable Include="AppUserName">
+      <Value>app-contoso-sales-prod</Value>
+    </SqlCmdVariable>
+  </ItemGroup>
+</Project>

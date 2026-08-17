@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DEV publish profile.
+
+  A publish profile is deployment POLICY as source-controlled configuration.
+  Its value is that the settings which decide whether a deployment can destroy
+  data are reviewed in a pull request, not typed into a dialog at 11pm.
+
+  Every setting is the same across dev/test/prod except the target name and the
+  SQLCMD variables. That is deliberate: if dev deploys under different rules
+  than prod, the plan you validated in dev is not the plan prod will run.
+
+  Connection details are NOT here. They come from the pipeline
+  (/TargetConnectionString), so this file carries no secrets and no server names.
+-->
+<Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+
+    <TargetDatabaseName>sqldb-contoso-sales-dev</TargetDatabaseName>
+    <DeployScriptFileName>Contoso.Sales.Database.sql</DeployScriptFileName>
+
+    <!-- ===== The safety settings =========================================== -->
+
+    <!-- Abort rather than run an operation DacFx believes can destroy data.
+         This is the single most important line in the file. The pipeline can
+         override it for dev/test only, and only as an explicit parameter. -->
+    <BlockOnPossibleDataLoss>True</BlockOnPossibleDataLoss>
+
+    <!-- Do not delete things that exist in the database but not in the project.
+         Essential for a team moving off manual deployment: the databases have
+         years of objects nobody has modelled yet, and the first publish must
+         not drop them. Revisit only once a drift check runs clean. -->
+    <DropObjectsNotInSource>False</DropObjectsNotInSource>
+    <DropPermissionsNotInSource>False</DropPermissionsNotInSource>
+    <DropRoleMembersNotInSource>False</DropRoleMembersNotInSource>
+    <DropStatisticsNotInSource>False</DropStatisticsNotInSource>
+
+    <!-- Adding a NOT NULL column to a populated table fails unless the model
+         gives it a DEFAULT. Keeping this False forces the developer to decide
+         what the existing rows should contain, instead of DacFx silently
+         inventing zeros and empty strings. -->
+    <GenerateSmartDefaults>False</GenerateSmartDefaults>
+
+    <!-- Column ORDER is not a meaningful difference, but treating it as one
+         causes a full table rebuild. Ignore it. -->
+    <IgnoreColumnOrder>True</IgnoreColumnOrder>
+
+    <!-- Do not emit ALTER DATABASE for collation/recovery/compatibility. Those
+         are managed by the platform team through Terraform, not by a schema
+         deploy - and on Azure SQL several of them cannot be set this way. -->
+    <ScriptDatabaseOptions>False</ScriptDatabaseOptions>
+
+    <!-- Re-check the model against the target after deploying. -->
+    <VerifyDeployment>True</VerifyDeployment>
+
+    <!-- Refuse to publish an Azure SQL DACPAC to a SQL Server target, or the
+         reverse. Catches a wrong service connection before it does damage. -->
+    <AllowIncompatiblePlatform>False</AllowIncompatiblePlatform>
+
+    <!-- Users and logins are environment-specific Entra principals created by
+         the post-deploy script; the model must not try to manage them.
+
+         NOTE the syntax. Publish profiles do NOT support a combined
+         <ExcludeObjectTypes>Users;Logins</ExcludeObjectTypes> element - DacFx
+         parses one boolean per object type and SILENTLY IGNORES the combined
+         form, which looks correct in review and does nothing at deploy time.
+         (Verified against DacFx 170.4.83 by round-tripping a profile through
+         DacProfile.Save.) -->
+    <ExcludeUsers>True</ExcludeUsers>
+    <ExcludeLogins>True</ExcludeLogins>
+    <ExcludeServerRoleMembership>True</ExcludeServerRoleMembership>
+    <ExcludeCredentials>True</ExcludeCredentials>
+
+    <!-- ===== Behaviour ===================================================== -->
+
+    <IncludeCompositeObjects>True</IncludeCompositeObjects>
+    <ScriptNewConstraintValidation>True</ScriptNewConstraintValidation>
+
+    <!-- CommandTimeout is deliberately absent: the publish profile format does
+         not carry it (DacFx drops it on save and ignores it on load). It is
+         passed on the SqlPackage command line instead - see
+         pipelines/templates/deploy.yml. -->
+
+    <!-- Registering the DACPAC writes deployment metadata into the target.
+         It enables `sqlpackage /Action:DriftReport`, but it also makes the
+         database refuse some out-of-band changes. This repo detects drift with
+         a DeployReport instead (pipelines/drift-check.yml), so leave it off. -->
+    <RegisterDataTierApplication>False</RegisterDataTierApplication>
+
+  </PropertyGroup>
+
+  <ItemGroup>
+    <SqlCmdVariable Include="EnvName">
+      <Value>dev</Value>
+    </SqlCmdVariable>
+    <SqlCmdVariable Include="AppUserName">
+      <Value>app-contoso-sales-dev</Value>
+    </SqlCmdVariable>
+  </ItemGroup>
+</Project>

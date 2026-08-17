@@ -1,0 +1,32 @@
+# Build output
+bin/
+obj/
+artifacts/
+
+# Deploy reports and generated scripts are pipeline artifacts, not source.
+# They are captured per-run in Azure DevOps; committing them creates noise and,
+# for a generated deploy script against production, a small disclosure risk.
+*.deploy-report.xml
+deploy-report.xml
+deploy-script.sql
+
+# SqlPackage / DacFx scratch
+*.dacpac.tmp
+
+# Never commit a profile carrying a connection string. Publish profiles in
+# publish/ are policy only - no servers, no credentials. If you generate one
+# from a GUI it may embed a connection string; check before committing.
+*.publish.user.xml
+
+# Local tool state
+.dotnet/
+.vs/
+.vscode/settings.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc

@@ -1,0 +1,200 @@
+# =============================================================================
+#  Nightly drift check
+# =============================================================================
+#
+#  Builds the DACPAC from main and asks each environment: "is there anything
+#  here that source control does not know about?"
+#
+#  For a team coming off manual deployment this is the most valuable pipeline in
+#  the repo, and the one to turn on FIRST - before any automated deployment. It
+#  is read-only, so it cannot break anything, and it answers the question nobody
+#  can currently answer: how far apart are our environments actually?
+#
+#  Expect it to be noisy on day one. That noise is the backlog. Work it down
+#  until it reports clean, and from then on any new finding means somebody
+#  changed a database outside the pipeline - caught the next morning instead of
+#  during the next release.
+#
+#  A finding is NOT automatically a mistake. Common legitimate causes:
+#    - an emergency fix applied by hand and not yet back-ported to the project
+#      (back-port it; that is the whole job)
+#    - indexes added by a DBA for performance (add them to the project)
+#    - objects deliberately outside the project's scope (exclude them, and
+#      write down why)
+#
+#  Register this as a SEPARATE pipeline in Azure DevOps pointing at this file.
+# =============================================================================
+
+name: drift-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+pr: none
+
+schedules:
+- cron: '0 6 * * *'          # 06:00 UTC daily
+  displayName: Nightly drift check
+  branches:
+    include:
+    - main
+  always: true               # run even when nothing has been committed
+
+parameters:
+- name: pool
+  type: object
+  default:
+    name: 'contoso-selfhosted-linux'
+
+- name: authMode
+  type: string
+  default: 'managed-identity'
+  values:
+  - managed-identity
+  - access-token
+
+- name: serviceConnection
+  type: string
+  default: 'contoso-azure-sql'
+
+- name: managedIdentityClientId
+  type: string
+  default: ''
+
+# Report only, or fail the build when an environment has drifted. Start with
+# false so the first weeks are informational, then flip it on once clean.
+- name: failOnDrift
+  type: boolean
+  default: false
+
+- name: environments
+  type: object
+  default:
+  - name: dev
+    server: 'sql-contoso-dev.database.windows.net'
+    database: 'sqldb-contoso-sales-dev'
+  - name: test
+    server: 'sql-contoso-test.database.windows.net'
+    database: 'sqldb-contoso-sales-test'
+  - name: prod
+    server: 'sql-contoso-prod.database.windows.net'
+    database: 'sqldb-contoso-sales-prod'
+
+stages:
+
+- stage: build
+  displayName: Build
+  jobs:
+  - template: templates/build.yml
+    parameters:
+      pool: ${{ parameters.pool }}
+
+- stage: drift
+  displayName: Check for drift
+  dependsOn: build
+  condition: succeeded()
+  jobs:
+  - ${{ each env in parameters.environments }}:
+    - job: drift_${{ env.name }}
+      displayName: 'Drift: ${{ env.name }}'
+      pool: ${{ parameters.pool }}
+      # One environment being adrift must not hide the others.
+      continueOnError: true
+      variables:
+        dacpacPath: '$(Pipeline.Workspace)/database/bin/Release/Contoso.Sales.Database.dacpac'
+        profilePath: '$(Pipeline.Workspace)/database/publish/${{ env.name }}.publish.xml'
+        reportDir: '$(Build.ArtifactStagingDirectory)/drift-${{ env.name }}'
+      steps:
+
+      - checkout: self
+        fetchDepth: 1
+
+      - download: current
+        artifact: database
+        displayName: Download DACPAC artifact
+
+      - task: UseDotNet@2
+        displayName: Install .NET SDK
+        inputs:
+          packageType: sdk
+          version: '8.0.x'
+
+      - script: dotnet tool restore
+        displayName: Restore pinned tools (sqlpackage)
+        workingDirectory: '$(Build.SourcesDirectory)'
+
+      - ${{ if eq(parameters.authMode, 'access-token') }}:
+        - task: AzureCLI@2
+          displayName: 'Deploy report: ${{ env.name }}'
+          inputs:
+            azureSubscription: ${{ parameters.serviceConnection }}
+            scriptType: bash
+            scriptLocation: inlineScript
+            workingDirectory: '$(Build.SourcesDirectory)'
+            inlineScript: |
+              set -euo pipefail
+              scripts/sql-deploy.sh \
+                --action report \
+                --env "$ENV_NAME" \
+                --server "$SQL_SERVER" \
+                --database "$SQL_DATABASE" \
+                --dacpac "$DACPAC" \
+                --profile "$PROFILE" \
+                --out-dir "$REPORT_DIR" \
+                --auth access-token
+          env:
+            ENV_NAME: ${{ env.name }}
+            SQL_SERVER: ${{ env.server }}
+            SQL_DATABASE: ${{ env.database }}
+            DACPAC: $(dacpacPath)
+            PROFILE: $(profilePath)
+            REPORT_DIR: $(reportDir)
+
+      - ${{ if eq(parameters.authMode, 'managed-identity') }}:
+        - script: |
+            set -euo pipefail
+            EXTRA=()
+            if [ -n "${MI_CLIENT_ID:-}" ]; then EXTRA+=(--client-id "$MI_CLIENT_ID"); fi
+            scripts/sql-deploy.sh \
+              --action report \
+              --env "$ENV_NAME" \
+              --server "$SQL_SERVER" \
+              --database "$SQL_DATABASE" \
+              --dacpac "$DACPAC" \
+              --profile "$PROFILE" \
+              --out-dir "$REPORT_DIR" \
+              --auth managed-identity \
+              ${EXTRA[@]+"${EXTRA[@]}"}
+          displayName: 'Deploy report: ${{ env.name }}'
+          workingDirectory: '$(Build.SourcesDirectory)'
+          env:
+            ENV_NAME: ${{ env.name }}
+            SQL_SERVER: ${{ env.server }}
+            SQL_DATABASE: ${{ env.database }}
+            DACPAC: $(dacpacPath)
+            PROFILE: $(profilePath)
+            REPORT_DIR: $(reportDir)
+            MI_CLIENT_ID: ${{ parameters.managedIdentityClientId }}
+
+      # --fail-on-change, not --fail-on-data-loss: for a drift check ANY pending
+      # operation is the finding. A clean environment produces an empty plan.
+      - script: |
+          set -euo pipefail
+          FOD="$(printf '%s' "${FAIL_ON_DRIFT:-false}" | tr '[:upper:]' '[:lower:]')"
+          GATE=()
+          if [ "$FOD" = "true" ]; then GATE+=(--fail-on-change); fi
+          python3 scripts/analyze-deploy-report.py \
+            "$REPORT_DIR/deploy-report.xml" \
+            --title "Drift: $ENV_NAME" \
+            --markdown-out "$REPORT_DIR/drift.md" \
+            --azdo \
+            ${GATE[@]+"${GATE[@]}"}
+        displayName: 'Analyse drift: ${{ env.name }}'
+        workingDirectory: '$(Build.SourcesDirectory)'
+        env:
+          ENV_NAME: ${{ env.name }}
+          REPORT_DIR: $(reportDir)
+          FAIL_ON_DRIFT: ${{ parameters.failOnDrift }}
+
+      - publish: '$(reportDir)'
+        displayName: 'Publish drift report: ${{ env.name }}'
+        artifact: 'drift-${{ env.name }}-$(Build.BuildId)'
+        condition: succeededOrFailed()

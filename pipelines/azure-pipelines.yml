@@ -1,0 +1,185 @@
+# =============================================================================
+#  Database CI/CD - Azure SQL Database via SDK-style SQL project + SqlPackage
+# =============================================================================
+#
+#  Build once, deploy the same artifact through dev -> test -> prod.
+#
+#  On a PULL REQUEST the pipeline builds the DACPAC and produces a deployment
+#  plan against the dev database WITHOUT applying anything. The reviewer sees
+#  the exact schema operations their change will cause. That single feature is
+#  what replaces "the DBA reads the script and hopes".
+#
+#  On MERGE to main it deploys dev, then test, then prod, each gated by an
+#  Azure DevOps Environment check.
+#
+#  SETUP - all of this is one-time, see docs/04-pipeline-design.md:
+#    1. Create Environments named below (Pipelines > Environments) and add
+#       approvers to sqldb-test and sqldb-prod. Approvals live on the
+#       Environment, not in this file - that is deliberate, so a pull request
+#       cannot edit away its own approval gate.
+#    2. Point `pool` at an agent that can reach the SQL private endpoint.
+#    3. Replace the server/database placeholders below.
+#    4. Grant the agent identity db_owner (or the Entra admin group) on each DB.
+# =============================================================================
+
+name: $(Date:yyyyMMdd)$(Rev:.r)
+
+trigger:
+  branches:
+    include:
+    - main
+  paths:
+    include:
+    - src/
+    - pipelines/
+    - scripts/
+    - .config/
+    - global.json
+
+pr:
+  branches:
+    include:
+    - main
+  paths:
+    include:
+    - src/
+    - pipelines/
+    - scripts/
+    - .config/
+    - global.json
+
+parameters:
+
+# The agent pool. Azure SQL behind a private endpoint is not reachable from a
+# Microsoft-hosted agent, so this is normally a self-hosted pool inside the VNet.
+# If your database allows public access, you can use:
+#   default: { vmImage: 'ubuntu-latest' }
+# and set authMode to access-token below.
+- name: pool
+  type: object
+  default:
+    name: 'contoso-selfhosted-linux'
+
+# managed-identity  - the agent VM's own identity. No secrets. Preferred.
+# access-token      - a token from the service connection. Use when the agent
+#                     has no managed identity (e.g. Microsoft-hosted).
+- name: authMode
+  type: string
+  default: 'managed-identity'
+  values:
+  - managed-identity
+  - access-token
+
+# Only needed when authMode = access-token.
+- name: serviceConnection
+  type: string
+  default: 'contoso-azure-sql'
+
+# Only needed when the agent uses a USER-assigned managed identity.
+- name: managedIdentityClientId
+  type: string
+  default: ''
+
+# Escape hatch for dev and test ONLY. scripts/sql-deploy.sh hard-refuses this
+# for prod, so ticking it cannot affect production.
+- name: allowDataLossInDevTest
+  type: boolean
+  default: false
+
+variables:
+  # --- replace these with your real server and database names ---------------
+  devSqlServer:   'sql-contoso-dev.database.windows.net'
+  devSqlDatabase: 'sqldb-contoso-sales-dev'
+  testSqlServer:   'sql-contoso-test.database.windows.net'
+  testSqlDatabase: 'sqldb-contoso-sales-test'
+  prodSqlServer:   'sql-contoso-prod.database.windows.net'
+  prodSqlDatabase: 'sqldb-contoso-sales-prod'
+
+stages:
+
+# -----------------------------------------------------------------------------
+- stage: build
+  displayName: Build
+  jobs:
+  - template: templates/build.yml
+    parameters:
+      pool: ${{ parameters.pool }}
+
+# -----------------------------------------------------------------------------
+# Pull request: produce the plan, apply nothing.
+# -----------------------------------------------------------------------------
+- stage: validate
+  displayName: Validate pull request
+  dependsOn: build
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+  jobs:
+  - template: templates/deploy.yml
+    parameters:
+      environment: dev
+      azdoEnvironment: 'sqldb-dev'
+      pool: ${{ parameters.pool }}
+      sqlServerFqdn: $(devSqlServer)
+      sqlDatabase: $(devSqlDatabase)
+      publish: false            # <-- read-only. This is the whole point.
+      authMode: ${{ parameters.authMode }}
+      serviceConnection: ${{ parameters.serviceConnection }}
+      managedIdentityClientId: ${{ parameters.managedIdentityClientId }}
+
+# -----------------------------------------------------------------------------
+# Merged to main: dev -> test -> prod.
+# -----------------------------------------------------------------------------
+- stage: deploy_dev
+  displayName: Deploy dev
+  dependsOn: build
+  condition: |
+    and(succeeded(),
+        ne(variables['Build.Reason'], 'PullRequest'),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - template: templates/deploy.yml
+    parameters:
+      environment: dev
+      azdoEnvironment: 'sqldb-dev'
+      pool: ${{ parameters.pool }}
+      sqlServerFqdn: $(devSqlServer)
+      sqlDatabase: $(devSqlDatabase)
+      authMode: ${{ parameters.authMode }}
+      serviceConnection: ${{ parameters.serviceConnection }}
+      managedIdentityClientId: ${{ parameters.managedIdentityClientId }}
+      allowDataLoss: ${{ parameters.allowDataLossInDevTest }}
+
+- stage: deploy_test
+  displayName: Deploy test
+  dependsOn: deploy_dev
+  condition: succeeded()
+  jobs:
+  - template: templates/deploy.yml
+    parameters:
+      environment: test
+      azdoEnvironment: 'sqldb-test'      # add approvers to this Environment
+      pool: ${{ parameters.pool }}
+      sqlServerFqdn: $(testSqlServer)
+      sqlDatabase: $(testSqlDatabase)
+      authMode: ${{ parameters.authMode }}
+      serviceConnection: ${{ parameters.serviceConnection }}
+      managedIdentityClientId: ${{ parameters.managedIdentityClientId }}
+      allowDataLoss: ${{ parameters.allowDataLossInDevTest }}
+
+- stage: deploy_prod
+  displayName: Deploy prod
+  dependsOn: deploy_test
+  condition: succeeded()
+  jobs:
+  - template: templates/deploy.yml
+    parameters:
+      environment: prod
+      azdoEnvironment: 'sqldb-prod'      # add approvers to this Environment
+      pool: ${{ parameters.pool }}
+      sqlServerFqdn: $(prodSqlServer)
+      sqlDatabase: $(prodSqlDatabase)
+      authMode: ${{ parameters.authMode }}
+      serviceConnection: ${{ parameters.serviceConnection }}
+      managedIdentityClientId: ${{ parameters.managedIdentityClientId }}
+      # allowDataLoss is intentionally not passed. It defaults to false, and
+      # sql-deploy.sh refuses it for prod even if someone adds it here.
+      commandTimeout: 600
